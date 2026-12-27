@@ -38,7 +38,11 @@ still refuse; an inert label never enables refraction.
 `material.create/edit` accept the same optional `pbr` block alongside a default
 appearance/color. A named PBR default also requires opacity exactly one, even
 when the command omits `pbr`; invalid combinations refuse before creating or
-editing the material. A density-only edit retains the entire existing look. Visual
+editing the material. A density-only edit retains the entire existing look.
+`material.edit` with `opacity` or `pbr` but no `appearance` or `color` changes the
+material's current look; a PBR look made translucent needs `pbr: null` too, and a
+material without a look needs a `color` (the colour its bodies show depends on the
+theme, so none is assumed). Visual
 response changes do not modify density, geometry, placement or engineering axes.
 No grade-specific optical or mechanical values are inferred from a name or color.
 
@@ -57,10 +61,12 @@ In-design swatches retain and reuse the response.
 ## Inspect, replace and inherit a look
 
 `appearance.chain` is a read-only command. Supply exactly one target: a body,
-a face index from `model.faces` with its body, or a component name/ID:
+a face from `model.faces` (its index or its name) with its body, or a component
+name/ID:
 
 ```json
 {"command":"appearance.chain","params":{"target":{"body":"Specimen","face":0}}}
+{"command":"appearance.chain","params":{"target":{"body":"Specimen","face":"F2:top"}}}
 {"command":"appearance.chain","params":{"target":{"component":"Housing"}}}
 ```
 
@@ -138,7 +144,7 @@ material properties. Oak is a uniform preview without grain; PLA has no printed
 layers; satin metals use an isotropic response. A physical material's density and
 engineering axes remain independent of these visual choices.
 
-The source values live in `assets/appearances/opaque_finishes.rs`. Assigning a
+The source values live in `crates/doc/embedded/assets/appearances/opaque_finishes.rs`. Assigning a
 preset saves its values inside the existing look, so a later library update does
 not change a saved assignment. This addition does not change the design format.
 
@@ -159,7 +165,9 @@ The static legacy `cpu-raster` descriptor retains its previous capabilities.
 No host gains HDRI, refraction, progressive/final rendering or EXR support.
 
 Look colors are decoded from sRGB8 to linear sRGB once in the shared document/scene
-adapter. PBR GPU vertices carry linear reflectance and optical parameters. The CPU
+adapter. On the GPU, a PBR triangle is a built triangle whose palette entry names its
+material: the palette's material table holds the linear reflectance and optical
+parameters, so a material edit rewrites table rows and no vertex. The CPU
 rasterizer interpolates world position and normals with perspective correction;
 the GPU uses the corresponding fragment interpolation. Both use the original
 [opaque BRDF](render-surface.md) and three fixed neutral directional lights in Z-up
@@ -174,7 +182,8 @@ model can darken rough metals. Transparent legacy looks retain approximate sorte
 alpha blending, including when seen in front of an opaque PBR surface; that is not
 glass optics. Nondefault exposure/environment controls remain explicitly unsupported.
 
-Scene uploads keep the 128 MiB bound, accounting for the larger PBR vertices.
+Scene uploads keep the product preview's vertex bound (512 MiB on 64-bit desktop, 128 MiB
+on the web and 32-bit targets); PBR vertices are the size of other built vertices.
 CPU face-map admission accounts for retained optical descriptors. Existing immutable
 capture, ownership, cancellation, stale-result rejection and PNG export policies
 remain in effect. Invalid/nonfinite geometry or zero input normals refuse.

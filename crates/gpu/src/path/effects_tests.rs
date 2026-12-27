@@ -1,6 +1,7 @@
 //! Device execution for layered weathering and nondestructive presentation.
 use super::*;
 use serde_json::json;
+use solidcraft_geom::MeshGeom;
 use solidcraft_render::job::{
     JobId, Phase,
     aging::{AgingKind, AgingLayer, AgingStack, BodyName, BodyTarget},
@@ -8,12 +9,43 @@ use solidcraft_render::job::{
     looks::{LookKind, LookLayer, LookStack},
     photographic::{Flare, Photographic},
 };
+use wgpu::util::DeviceExt;
+
+// Validate each live receipt before comparing deterministic accounting. RAM
+// snapshots and other retained leases can change between otherwise equal checks.
+fn preflight_without_memory_observations(mut reply: serde_json::Value) -> serde_json::Value {
+    let total = reply["admission"]["estimated_total_bytes"].as_u64().unwrap();
+    let memory = reply["admission"]["host_memory"].as_object_mut().expect("native preflight reports its RAM admission");
+    let required = memory["required_bytes"].as_u64().unwrap();
+    let admitted = memory["admitted_bytes"].as_u64().unwrap();
+    let credited = memory["credited_bytes"].as_u64().unwrap();
+    let additional = memory["additional_bytes"].as_u64().unwrap();
+    let physical = memory["physical_debit_bytes"].as_u64().unwrap();
+    let available = memory["available_bytes"].as_u64().unwrap();
+    let capacity = memory["capacity_bytes"].as_u64().unwrap();
+    assert_eq!(required, total, "native debit includes the complete public admission");
+    assert_eq!(required.checked_sub(credited), Some(additional));
+    assert_eq!(credited, required, "native preflight reports its fully funded prepared capture");
+    assert_eq!(additional, 0, "the final capture self-check needs no new allocation");
+    assert!(additional <= available, "new native debit fits its available RAM: {memory:?}");
+    assert_eq!(available, capacity.saturating_sub(physical), "physical debit accounts for the snapshot allowance");
+    assert!(admitted.checked_add(required).unwrap() <= memory["software_limit_bytes"].as_u64().unwrap());
+    assert!(
+        matches!(memory["source"].as_str(), Some("system_available" | "system_and_cgroup" | "conservative_fallback")),
+        "native receipt identifies its capacity source"
+    );
+    // Keep required_bytes and every non-observation field in the exact comparison.
+    for field in ["admitted_bytes", "available_bytes", "capacity_bytes", "physical_debit_bytes", "source"] {
+        memory.remove(field).unwrap();
+    }
+    reply
+}
 
 #[test]
 fn saved_targeted_aging_reaches_preflight_and_start_after_cold_reopen() {
     let Some(executor) = executor() else { return };
     assert!(executor.supports_aging());
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"body_name":"Decoy","length":1,"width":1,"height":1})).unwrap();
     session.execute("solid.box", &json!({"body_name":"Target panel","length":20,"width":15,"height":6})).unwrap();
     let state = session.model.state();
@@ -32,7 +64,7 @@ fn saved_targeted_aging_reaches_preflight_and_start_after_cold_reopen() {
         )
         .unwrap();
     let native = solidcraft_io::write_design_container(&session.doc).unwrap();
-    session = solidcraft_engine::Session::new(solidcraft_io::read_design(&native).unwrap());
+    session = solidcraft_engine_app::session_new(solidcraft_io::read_design(&native).unwrap());
     let host = ImageHost::with_executor(Arc::new(executor)).unwrap();
     session.register_render_job_host(host.clone()).unwrap();
     let document = session.doc.clone();
@@ -48,7 +80,10 @@ fn saved_targeted_aging_reaches_preflight_and_start_after_cold_reopen() {
     assert_eq!(runtime_target["body_name"], "Target panel");
     assert_ne!(runtime_target["body_index"], original["options"]["aging"][0]["target"]["body_index"]);
     let saved = session.doc.render.setups["Aging"].clone();
-    assert_eq!(checked, session.execute("render.preflight", &json!({"settings":saved})).unwrap());
+    assert_eq!(
+        preflight_without_memory_observations(checked.clone()),
+        preflight_without_memory_observations(session.execute("render.preflight", &json!({"settings":saved})).unwrap())
+    );
     assert_eq!(host.admitted_bytes(), 0);
 
     let started = session.execute("render.start", &json!({"setup":"Aging"})).unwrap();
@@ -170,7 +205,7 @@ fn weathering_reference(@builtin(global_invocation_id) gid:vec3<u32>){
         seen.push(pixels);
         stack.move_layer(0, 1).unwrap();
     }
-    let expected = dust.color_srgb.map(solidcraft_render::surface::srgb8_to_linear);
+    let expected = dust.color_srgb.map(solidcraft_viewport::surface::srgb8_to_linear);
     for (actual, expected) in seen[0][0][..3].iter().zip(expected) {
         assert!((f64::from(*actual) - expected).abs() < 1e-6);
     }
@@ -225,7 +260,7 @@ fn photographic_and_ordered_colour_effects_change_png_not_raw_master_and_regrade
     assert_ne!(base.0, photo.0);
     assert_eq!(base.1, photo.1);
     let host = ImageHost::with_executor(Arc::new(executor)).unwrap();
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.register_render_job_host(host).unwrap();
     session.execute("solid.box", &json!({"length":20,"width":15,"height":6})).unwrap();
     let request =
@@ -253,11 +288,11 @@ fn photographic_and_ordered_colour_effects_change_png_not_raw_master_and_regrade
 /// not by a raster-backed test double claiming an unsupported capability.
 #[test]
 fn saved_aging_identity_reaches_real_gpu_after_cold_reopen() {
-    use solidcraft_engine::{Session, doc, io};
+    use solidcraft_engine::{doc, io};
     let Some(executor) = executor() else { return };
     assert!(executor.supports_aging());
     let host = ImageHost::with_executor(Arc::new(executor)).unwrap();
-    let mut source = Session::default();
+    let mut source = solidcraft_engine_app::session();
     source.execute("solid.box", &json!({"body_name":"Before","length":1,"width":1,"height":1})).unwrap();
     let created = source.execute("solid.box", &json!({"body_name":"Target panel","length":2,"width":2,"height":1})).unwrap();
     let target = doc::render_surface::RenderBodyTarget {
@@ -284,7 +319,7 @@ fn saved_aging_identity_reaches_real_gpu_after_cold_reopen() {
     let bytes = io::write_design_container(&source.doc).unwrap();
     let reopened = io::read_design(&bytes).unwrap();
     assert_eq!(reopened.render, source.doc.render);
-    let mut session = Session::new(reopened);
+    let mut session = solidcraft_engine_app::session_new(reopened);
     session.set_render_job_host(Some(ImageHost::cooperative())).unwrap();
     session.register_render_job_host(host).unwrap();
     let first = session.execute("render.preflight", &json!({"setup":"Aging"})).unwrap();
@@ -294,7 +329,10 @@ fn saved_aging_identity_reaches_real_gpu_after_cold_reopen() {
     assert_ne!(first["options"]["aging"][0]["target"]["body_index"], checked["options"]["aging"][0]["target"]["body_index"]);
     assert_eq!(checked["options"]["aging"][0]["target"]["body_name"], "Target panel");
     let saved = session.doc.render.setups["Aging"].clone();
-    assert_eq!(checked, session.execute("render.preflight", &json!({"settings":saved})).unwrap());
+    assert_eq!(
+        preflight_without_memory_observations(checked.clone()),
+        preflight_without_memory_observations(session.execute("render.preflight", &json!({"settings":saved})).unwrap())
+    );
     let physical = session.execute("component.properties", &json!({})).unwrap();
     let before = session.doc.clone();
     let history = (session.revision, session.undo.len(), session.redo.len());
@@ -316,7 +354,7 @@ fn saved_aging_identity_reaches_real_gpu_after_cold_reopen() {
 
 #[test]
 fn scratch_world_point_is_invariant_when_only_camera_target_crosses_a_noise_period() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = executor.context;
     let mut stack = AgingStack::default();
     stack
@@ -364,7 +402,7 @@ fn scratch_world_reference(@builtin(global_invocation_id) gid:vec3<u32>){{
             cache: None,
         });
         let mut req = request(4);
-        req.camera.target = solidcore_record::Vec3::new(0.0, target_y, 0.0);
+        req.camera.target = solidcraft_kernel_api::Vec3::new(0.0, target_y, 0.0);
         let mut task =
             Task::new(context.clone(), sphere(white()), req, JobOptions { aging: stack, ..Default::default() }, CancelToken::default()).unwrap();
         context.queue.write_buffer(&task.uniform, 0, &task.parameters(16).unwrap());
@@ -484,7 +522,7 @@ fn scratch_band_reference(@builtin(global_invocation_id) gid:vec3<u32>){
 fn scratch_analytic_triangle_hits_keep_world_phase_for_signed_camera_and_world_origins() {
     use solidcraft_geom::Mesh;
     use solidcraft_render::ProductMesh;
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = executor.context;
     let source = format!(
         "{SHADER}\n{}",
@@ -594,7 +632,12 @@ fn scratch_geometry_reference(@builtin(global_invocation_id) gid:vec3<u32>){
                     let carry = f32::from_le_bytes(parameters[carry_offset..carry_offset + 4].try_into().unwrap());
                     let expected = stack.gpu_layers([target.x, target.y, target.z]).unwrap()[0][11];
                     assert_eq!(carry.to_bits(), expected.to_bits());
-                    assert_eq!(&parameters[parameters.len() - 4..], &[0; 4], "the determinant materialization lane remains positive zero");
+                    // studio_weights.w precedes the sixteen-byte page metadata.
+                    assert_eq!(
+                        &parameters[parameters.len() - 20..parameters.len() - 16],
+                        &[0; 4],
+                        "the determinant materialization lane remains positive zero"
+                    );
                     context.queue.write_buffer(&task.uniform, 0, &parameters);
                     let mut encoder = context.device.create_command_encoder(&Default::default());
                     {
@@ -760,7 +803,7 @@ fn saved_coat_gpu_capture_reopen_and_actual_render_match_independent_normal_inci
     }
     use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
     let Some(executor) = executor() else { return };
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"body_name":"Panel","corner":[-10,-10,-2],"length":20,"width":20,"height":2})).unwrap();
     session
         .execute(
@@ -780,7 +823,7 @@ fn saved_coat_gpu_capture_reopen_and_actual_render_match_independent_normal_inci
         )
         .unwrap();
     let container = solidcraft_io::write_design_container(&session.doc).unwrap();
-    session = solidcraft_engine::Session::new(solidcraft_io::read_design(&container).unwrap());
+    session = solidcraft_engine_app::session_new(solidcraft_io::read_design(&container).unwrap());
     session.execute("render.scene", &json!({})).unwrap();
     let host = ImageHost::with_executor(Arc::new(executor)).unwrap();
     session.register_render_job_host(host.clone()).unwrap();
@@ -823,7 +866,10 @@ fn saved_coat_gpu_capture_reopen_and_actual_render_match_independent_normal_inci
     let mut plain = saved.clone();
     plain.coats = Default::default();
     let baseline_check = session.execute("render.preflight", &json!({"settings":plain})).unwrap();
-    assert_eq!(checked["admission"], baseline_check["admission"]);
+    assert_eq!(
+        preflight_without_memory_observations(checked.clone())["admission"],
+        preflight_without_memory_observations(baseline_check.clone())["admission"]
+    );
     assert_eq!(checked["retained_options_bytes"], baseline_check["retained_options_bytes"]);
     let mut zero = saved;
     let row = zero.coats.iter().next().unwrap().clone();
@@ -852,7 +898,7 @@ fn saved_coat_gpu_capture_reopen_and_actual_render_match_independent_normal_inci
 #[test]
 fn saved_gpu_coat_survives_builtin_maps_aging_and_guided_filter_without_changing_the_raw_master() {
     let Some(executor) = executor() else { return };
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"body_name":"Panel","corner":[-10,-10,-2],"length":20,"width":20,"height":2})).unwrap();
     session
         .execute("appearance.assign", &json!({"bodies":["Panel"],"color":[128,64,32],"pbr":{"metallic":0,"roughness":0.5,"dielectric_ior":1}}))
@@ -866,7 +912,7 @@ fn saved_gpu_coat_survives_builtin_maps_aging_and_guided_filter_without_changing
         .execute("render.library.surface.bind", &json!({"name":"Coat","surface":{"id":"SURF-001","body_index":0,"body_name":"Panel","scale":10}}))
         .unwrap();
     let bytes = solidcraft_io::write_design_container(&session.doc).unwrap();
-    session = solidcraft_engine::Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    session = solidcraft_engine_app::session_new(solidcraft_io::read_design(&bytes).unwrap());
     session.execute("render.scene", &json!({})).unwrap();
     let host = ImageHost::with_executor(Arc::new(executor)).unwrap();
     session.register_render_job_host(host).unwrap();
@@ -876,33 +922,53 @@ fn saved_gpu_coat_survives_builtin_maps_aging_and_guided_filter_without_changing
     let world = session.world_state().unwrap();
     let session_camera = session.camera;
     let history = (session.revision, session.model.recomputed, session.undo.len(), session.redo.len());
-    let complete = |session: &mut solidcraft_engine::Session, setup: solidcraft_engine::doc::render_settings::RenderSetup| {
+    let complete = |variant: &str, session: &mut solidcraft_engine::Session, setup: solidcraft_engine::doc::render_settings::RenderSetup| {
+        let submitted = std::time::Instant::now();
         let reply = session.execute("render.start", &json!({"settings":setup})).unwrap();
         let id: JobId = serde_json::from_value(reply["job"].clone()).unwrap();
         let handle = session.render_job_handle(id).unwrap();
-        let status = handle.wait_timeout(Duration::from_secs(60)).unwrap();
-        assert_eq!(status.progress.phase, Phase::Completed, "{status:?}");
-        handle.frame().unwrap().unwrap()
+        // Cold Vulkan setup can compile mapped and denoising pipelines. Allow that
+        // preparation separately, then keep one fixed normal-render deadline.
+        let queue_deadline = submitted + Duration::from_secs(30);
+        let setup_deadline = submitted + Duration::from_secs(600);
+        let mut render_deadline = None;
+        let status = loop {
+            let status = handle.status().unwrap_or_else(|error| panic!("{variant}: render status failed: {error:?}"));
+            let now = std::time::Instant::now();
+            let deadline = match status.progress.phase {
+                Phase::Completed => break status,
+                Phase::Failed | Phase::Cancelled => panic!("{variant}: render ended: {status:?}"),
+                Phase::Queued => queue_deadline,
+                Phase::Preparing => setup_deadline,
+                _ => *render_deadline.get_or_insert(now + Duration::from_secs(60)),
+            };
+            assert!(now < deadline, "{variant}: render did not complete within its phase budget: {status:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        handle
+            .frame()
+            .unwrap_or_else(|error| panic!("{variant}: completed frame lookup failed: {error:?}; {status:?}"))
+            .unwrap_or_else(|| panic!("{variant}: completed without a frame: {status:?}"))
     };
     let saved = session.doc.render.setups["Coat"].clone();
-    let actual = complete(&mut session, saved.clone());
+    let actual = complete("actual", &mut session, saved.clone());
     let mut uncoated = saved.clone();
     uncoated.coats = Default::default();
-    let plain = complete(&mut session, uncoated);
+    let plain = complete("plain", &mut session, uncoated);
     assert_ne!(actual.linear_exr().unwrap(), plain.linear_exr().unwrap(), "maps and aging cannot erase the captured coat");
     let mut unmapped = saved.clone();
     unmapped.surfaces = Default::default();
-    let no_map = complete(&mut session, unmapped);
+    let no_map = complete("no_map", &mut session, unmapped);
     assert_ne!(actual.linear_exr().unwrap(), no_map.linear_exr().unwrap(), "maps still modify the coated substrate");
     let mut unaged = saved.clone();
     let Some(solidcraft_engine::doc::render_settings::RenderJob::GpuPath { options, .. }) = &mut unaged.job else { panic!("GPU") };
     options.aging = Default::default();
-    let no_age = complete(&mut session, unaged);
+    let no_age = complete("no_age", &mut session, unaged);
     assert_ne!(actual.linear_exr().unwrap(), no_age.linear_exr().unwrap(), "aging still modifies the mapped coat/substrate");
     let mut unfiltered = saved.clone();
     let Some(solidcraft_engine::doc::render_settings::RenderJob::GpuPath { options, .. }) = &mut unfiltered.job else { panic!("GPU") };
     options.denoise = false;
-    let raw = complete(&mut session, unfiltered);
+    let raw = complete("raw", &mut session, unfiltered);
     assert_eq!(actual.linear_exr().unwrap(), raw.linear_exr().unwrap(), "denoising cannot enter coated raw transport");
     assert_eq!(session.doc.render.setups["Coat"], saved);
     assert!(Arc::ptr_eq(&document, &session.doc));
@@ -911,4 +977,407 @@ fn saved_gpu_coat_survives_builtin_maps_aging_and_guided_filter_without_changing
     assert!(Arc::ptr_eq(&world, &session.world_state().unwrap()));
     assert_eq!(session.camera, session_camera);
     assert_eq!((session.revision, session.model.recomputed, session.undo.len(), session.redo.len()), history);
+}
+
+// Live-viewport display resolve: the GPU pass must give the CPU encoder's pixels within 1/255.
+fn live_options(options: JobOptions) -> JobOptions {
+    JobOptions { live_preview: true, ..options }
+}
+
+fn max_channel_difference(a: &[u8], b: &[u8]) -> u8 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+}
+
+fn cpu_display(task: &Task, linear: &[[f32; 4]]) -> Vec<u8> {
+    let mut rgba = vec![0; linear.len() * 4];
+    task.display().encode(linear, &mut rgba, &CancelToken::default()).unwrap();
+    rgba
+}
+
+/// A synthetic film: HDR colour, partial and zero coverage, exact zeros.
+fn synthetic_film(pixels: usize, samples: u32) -> Vec<u8> {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let mut bytes = Vec::with_capacity(pixels * 16);
+    for index in 0..pixels {
+        let coverage = match index % 7 {
+            0 => 0.0,
+            1 => 1.0,
+            _ => next(),
+        };
+        let scale = if index % 5 == 0 { 40.0 } else { 2.0 };
+        let colour = [next() * scale, if index % 11 == 0 { 0.0 } else { next() * scale }, next() * 0.01];
+        for value in [colour[0], colour[1], colour[2], coverage] {
+            bytes.extend_from_slice(&(value * samples as f32).to_le_bytes());
+        }
+    }
+    bytes
+}
+
+#[test]
+fn live_display_resolve_matches_cpu_presentation_within_one_code() {
+    use solidcraft_render::job::finishing::{Backdrop, BackdropMode};
+    let Some(executor) = executor() else { return };
+    let backdrop = |mode| Backdrop { mode, first_srgb: [250, 240, 30], second_srgb: [10, 60, 200], center: [0.3, 0.6], radius: 0.8 };
+    let graded = Finishing { rgb_gain: [1.2, 0.9, 1.1], contrast: 1.3, saturation: 0.6, vignette: 0.4, ..Default::default() };
+    let cases = [
+        ("default", JobOptions::default(), false),
+        ("aces exposure", JobOptions { tone_map: ToneMap::AcesFitted, exposure_ev: 1.5, ..Default::default() }, false),
+        ("finishing", JobOptions { finishing: graded, ..Default::default() }, false),
+        ("finishing aces", JobOptions { finishing: graded, tone_map: ToneMap::AcesFitted, exposure_ev: -2.0, ..Default::default() }, false),
+        ("vertical backdrop", JobOptions { backdrop: Some(backdrop(BackdropMode::Vertical)), ..Default::default() }, false),
+        ("horizontal backdrop", JobOptions { backdrop: Some(backdrop(BackdropMode::Horizontal)), finishing: graded, ..Default::default() }, false),
+        ("radial backdrop", JobOptions { backdrop: Some(backdrop(BackdropMode::Radial)), ..Default::default() }, false),
+        ("transparent", JobOptions { finishing: graded, ..Default::default() }, true),
+    ];
+    let (width, height) = (61_u32, 37_u32);
+    let samples = 6_u32;
+    for (name, options, transparent) in cases {
+        let mut request = request(8);
+        (request.width, request.height) = (width, height);
+        request.transparent_background = transparent;
+        request.background = [200, 30, 90];
+        let mut task = Task::new(executor.context.clone(), sphere(white()), request, live_options(options), CancelToken::default()).unwrap();
+        task.sample = samples;
+        // The film buffer of a job cannot be written from the host: bind a synthetic one.
+        let film = synthetic_film((width * height) as usize, samples);
+        let source = executor.context.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("synthetic film"),
+            contents: &film,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let parameters = display_resolve::parameters(&task).unwrap_or_else(|| panic!("{name}: the GPU reproduces this presentation"));
+        let resolve = display_resolve::Resolve::new(&executor.context, width * height, &source).unwrap();
+        let rgba = resolve.run(&task, &parameters).unwrap();
+        let linear: Vec<[f32; 4]> = film
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|pixel| std::array::from_fn(|i| f32::from_le_bytes(pixel[i * 4..i * 4 + 4].try_into().unwrap()) / samples as f32))
+            .collect();
+        let expected = cpu_display(&task, &linear);
+        let worst = max_channel_difference(&rgba, &expected);
+        let different = rgba.iter().zip(&expected).filter(|(a, b)| a != b).count();
+        assert!(worst <= 1, "{name}: GPU display resolve differs by {worst}/255 ({different} channels differ)");
+    }
+}
+
+#[test]
+fn live_display_resolve_leaves_cpu_only_presentation_and_nonfinite_film_to_the_cpu_or_an_error() {
+    let Some(executor) = executor() else { return };
+    let cpu_only = [
+        JobOptions {
+            finishing: Finishing {
+                bloom: Some(solidcraft_render::job::bloom::Bloom { strength: 0.25, threshold: 0.1, radius: 1 }),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        JobOptions {
+            finishing: Finishing { photographic: Photographic { grain: 0.01, seed: 17, ..Default::default() }, ..Default::default() },
+            ..Default::default()
+        },
+        JobOptions {
+            finishing: Finishing {
+                looks: {
+                    let mut looks = LookStack::default();
+                    looks.push(LookLayer { kind: LookKind::Sepia, ..Default::default() }).unwrap();
+                    looks
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        JobOptions { supersampling: 2, ..Default::default() },
+    ];
+    for options in cpu_only {
+        let mut task = Task::new(executor.context.clone(), sphere(white()), request(8), live_options(options), CancelToken::default()).unwrap();
+        task.sample = 1;
+        assert!(!task.resolve_live_preview().unwrap());
+        assert!(task.take_raw_preview().is_none());
+    }
+    // A broken film value is an error, never a silently clamped pixel.
+    let mut task =
+        Task::new(executor.context.clone(), sphere(white()), request(8), live_options(JobOptions::default()), CancelToken::default()).unwrap();
+    task.sample = 1;
+    for poison in [f32::NAN, f32::INFINITY, -1.0] {
+        let mut film = synthetic_film(64, 1);
+        film[4..8].copy_from_slice(&poison.to_le_bytes());
+        let source = executor.context.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("poisoned film"),
+            contents: &film,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let parameters = display_resolve::parameters(&task).unwrap();
+        let resolve = display_resolve::Resolve::new(&executor.context, 64, &source).unwrap();
+        assert!(resolve.run(&task, &parameters).is_err(), "{poison} must fail, not clamp");
+    }
+    // Negative zero is a valid zero radiance.
+    let mut film = synthetic_film(64, 1);
+    film[0..4].copy_from_slice(&(-0.0_f32).to_le_bytes());
+    let source = executor.context.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("negative zero film"),
+        contents: &film,
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let parameters = display_resolve::parameters(&task).unwrap();
+    assert!(display_resolve::Resolve::new(&executor.context, 64, &source).unwrap().run(&task, &parameters).is_ok());
+}
+
+fn decode_png(png: &[u8]) -> Vec<u8> {
+    image::load_from_memory(png).unwrap().to_rgba8().into_raw()
+}
+
+fn run_to_end(task: &mut Task) -> (Vec<(u32, Vec<u8>, bool)>, Vec<u8>) {
+    task.preview_enabled = true;
+    let mut previews = Vec::new();
+    for _ in 0..20_000 {
+        let poll = task.step(4096).unwrap();
+        if let Some(raw) = task.take_raw_preview() {
+            assert!(task.take_preview().is_none(), "one pass publishes one kind of preview");
+            previews.push((raw.samples_per_pixel, raw.rgba, true));
+        }
+        if let Some(preview) = task.take_preview() {
+            previews.push((preview.samples_per_pixel, decode_png(&preview.png), false));
+        }
+        if let TaskPoll::Complete(png) = poll {
+            return (previews, png);
+        }
+    }
+    panic!("bounded live fixture did not finish")
+}
+
+#[test]
+fn live_viewport_previews_are_raw_sparse_and_match_complete_prefixes_while_the_final_png_is_unchanged() {
+    let Some(executor) = executor() else { return };
+    let scene = sphere_grid(white(), 8, 16);
+    for denoise in [false, true] {
+        let base = JobOptions {
+            samples: 8,
+            max_depth: 3,
+            seed: 47,
+            denoise,
+            tone_map: ToneMap::AcesFitted,
+            exposure_ev: 0.5,
+            finishing: Finishing { contrast: 1.1, vignette: 0.2, ..Default::default() },
+            ..Default::default()
+        };
+        let mut live = Task::new(executor.context.clone(), scene.clone(), request(16), live_options(base), CancelToken::default()).unwrap();
+        let (previews, live_png) = run_to_end(&mut live);
+        let ordinals: Vec<_> = previews.iter().map(|(samples, ..)| *samples).collect();
+        assert!(ordinals.windows(2).all(|pair| pair[0] < pair[1]) && ordinals.iter().all(|samples| (1..8).contains(samples)), "{ordinals:?}");
+        for required in [1, 2, 4] {
+            assert!(ordinals.contains(&required), "power-of-two pass {required} is always previewed: {ordinals:?}");
+        }
+        assert!(previews.iter().all(|(.., raw)| *raw), "the GPU reproduces this presentation");
+        for (samples, rgba, _) in &previews {
+            let mut prefix =
+                Task::new(executor.context.clone(), scene.clone(), request(16), JobOptions { samples: *samples, ..base }, CancelToken::default())
+                    .unwrap();
+            let (_, expected) = run_to_end(&mut prefix);
+            let worst = max_channel_difference(rgba, &decode_png(&expected));
+            assert!(worst <= 1, "denoise {denoise}: raw preview of pass {samples} differs by {worst}/255 from the PNG of its complete prefix");
+        }
+        let mut formal = Task::new(executor.context.clone(), scene.clone(), request(16), base, CancelToken::default()).unwrap();
+        let (formal_previews, formal_png) = run_to_end(&mut formal);
+        assert_eq!(live_png, formal_png, "denoise {denoise}: live mode cannot change the final PNG");
+        assert_eq!(
+            formal_previews.iter().map(|(samples, ..)| *samples).collect::<Vec<_>>(),
+            (1..8).collect::<Vec<_>>(),
+            "formal jobs preview every pass"
+        );
+        assert!(formal_previews.iter().all(|(.., raw)| !*raw), "formal jobs never publish raw previews");
+    }
+}
+
+/// Steps a job to its last sample, returning the film bits there, the widest submission seen,
+/// the published ordinals and the final PNG.
+fn run_recording_batches(task: &mut Task) -> (Vec<u32>, u32, Vec<u32>, Vec<u8>) {
+    task.preview_enabled = true;
+    let (mut widest, mut ordinals, mut bits) = (1, Vec::new(), None);
+    for _ in 0..20_000 {
+        if task.sample == task.target_samples() && bits.is_none() {
+            let film = task.read_linear().unwrap();
+            bits = Some(film.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>());
+        }
+        let poll = task.step(4096).unwrap();
+        widest = widest.max(task.last_batch);
+        if let Some(raw) = task.take_raw_preview() {
+            ordinals.push(raw.samples_per_pixel);
+        }
+        if let Some(preview) = task.take_preview() {
+            ordinals.push(preview.samples_per_pixel);
+        }
+        if let TaskPoll::Complete(png) = poll {
+            return (bits.expect("the film was read at the target"), widest, ordinals, png);
+        }
+    }
+    panic!("bounded live fixture did not finish")
+}
+
+#[test]
+fn live_jobs_chain_the_samples_between_publications_without_changing_the_film() {
+    let Some(executor) = executor() else { return };
+    let scene = sphere(white());
+    let base = JobOptions { samples: 64, max_depth: 3, seed: 11, ..Default::default() };
+    let mut formal = Task::new(executor.context.clone(), scene.clone(), request(16), base, CancelToken::default()).unwrap();
+    let (formal_film, formal_widest, formal_ordinals, formal_png) = run_recording_batches(&mut formal);
+    assert_eq!(formal_widest, 1, "a formal job previews every pass, so it never batches");
+    assert_eq!(formal_ordinals, (1..64).collect::<Vec<_>>(), "formal jobs keep one preview per sample");
+    let mut live = Task::new(executor.context.clone(), scene, request(16), live_options(base), CancelToken::default()).unwrap();
+    let (live_film, widest, ordinals, live_png) = run_recording_batches(&mut live);
+    assert!(widest > 1, "a cheap live pass must chain the samples between two publications (widest {widest})");
+    assert!(widest <= MAX_BATCH_SAMPLES);
+    for required in [1, 2, 4, 8, 16, 32] {
+        assert!(ordinals.contains(&required), "power-of-two pass {required} is still previewed: {ordinals:?}");
+    }
+    assert_eq!(live_film, formal_film, "batching between live previews cannot change one film bit");
+    assert_eq!(live_png, formal_png, "nor the final PNG");
+}
+
+/// Explicit timing probe: a live job stepped like the image host does, 512x512.
+#[test]
+#[ignore = "manual GPU measurement of live job batching"]
+fn live_job_total_time_probe() {
+    let executor = executor().expect("probe requires an adapter");
+    let samples = std::env::var("SOLIDCRAFT_PATH_BENCH_SAMPLES").ok().map(|s| s.parse::<u32>().unwrap()).unwrap_or(64);
+    let options = live_options(JobOptions { samples, max_depth: 3, seed: 3, ..Default::default() });
+    for round in 0..3 {
+        let mut task = Task::new(executor.context.clone(), sphere(white()), request(512), options, CancelToken::default()).unwrap();
+        let started = Instant::now();
+        let (previews, _) = run_to_end(&mut task);
+        eprintln!(
+            "LIVE_PROBE round={round} total_ms={:.1} previews={} widest_batch={}",
+            started.elapsed().as_secs_f64() * 1000.0,
+            previews.len(),
+            task.last_batch
+        );
+    }
+}
+
+#[test]
+fn live_viewport_falls_back_to_png_previews_for_bloom_and_keeps_every_final_bit() {
+    let Some(executor) = executor() else { return };
+    let scene = sphere_grid(white(), 8, 16);
+    let base = JobOptions {
+        samples: 4,
+        max_depth: 3,
+        seed: 5,
+        finishing: Finishing {
+            bloom: Some(solidcraft_render::job::bloom::Bloom { strength: 0.25, threshold: 0.1, radius: 1 }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut live = Task::new(executor.context.clone(), scene.clone(), request(16), live_options(base), CancelToken::default()).unwrap();
+    let (previews, live_png) = run_to_end(&mut live);
+    assert!(!previews.is_empty() && previews.iter().all(|(.., raw)| !*raw), "bloom previews stay PNG");
+    let mut formal = Task::new(executor.context.clone(), scene, request(16), base, CancelToken::default()).unwrap();
+    assert_eq!(live_png, run_to_end(&mut formal).1);
+}
+
+/// Indicative timing of one preview at 1440x810 (`--ignored --nocapture`): the CPU publication
+/// chain the viewport used (readback, tone map, PNG, SHA-256, PNG decode) against the GPU resolve.
+#[test]
+#[ignore = "timing probe, run on demand"]
+fn live_preview_publication_cost_cpu_chain_versus_gpu_resolve() {
+    use sha2::Digest;
+    let Some(executor) = executor() else { return };
+    let scene = sphere_grid(white(), 24, 48);
+    let mut request = request(16);
+    (request.width, request.height) = (1440, 810);
+    let median = |mut times: Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    };
+    let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
+    // A 1-2 spp path traced image is noisy and barely compresses; the sphere fixture below is
+    // mostly flat background. Time the PNG chain on a noisy image of the same size too.
+    {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let rgba: Vec<u8> = (0..1440 * 810 * 4)
+            .map(|index| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                if index % 4 == 3 { 255 } else { 96 + ((state >> 33) as u8 & 0x3f) }
+            })
+            .collect();
+        let start = Instant::now();
+        let mut png_task = solidcraft_render::job::PngTask::new(&request, rgba, CancelToken::default()).unwrap();
+        let png = loop {
+            if let TaskPoll::Complete(png) = png_task.step(4096).unwrap() {
+                break png;
+            }
+        };
+        let encode = ms(start);
+        let start = Instant::now();
+        let digest = sha2::Sha256::digest(&png);
+        let hash = ms(start);
+        let start = Instant::now();
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        eprintln!(
+            "PREVIEW_COST noisy 1440x810 png_bytes={} png={encode:.2} sha256={hash:.2} png_decode={:.2} ({} {})",
+            png.len(),
+            ms(start),
+            digest.len(),
+            decoded.width()
+        );
+    }
+    for denoise in [false, true] {
+        let options = JobOptions { samples: 4, max_depth: 3, seed: 3, denoise, tone_map: ToneMap::AcesFitted, ..Default::default() };
+        let mut task = Task::new(executor.context.clone(), scene.clone(), request.clone(), live_options(options), CancelToken::default()).unwrap();
+        while task.sample < 1 {
+            task.dispatch().unwrap();
+        }
+        let (mut read, mut encode, mut png_time, mut hash, mut decode, mut gpu) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+        for _ in 0..7 {
+            let start = Instant::now();
+            let mut linear = task.read_checkpoint().unwrap();
+            if let Some(denoiser) = task.denoiser.as_ref().filter(|_| denoise) {
+                drop(linear);
+                linear = denoiser.read_filtered(&task, false).unwrap();
+            }
+            read.push(ms(start));
+            let start = Instant::now();
+            task.encode_output(linear, None).unwrap();
+            encode.push(ms(start));
+            let start = Instant::now();
+            let mut png_task = task.png.take().unwrap();
+            let png = loop {
+                if let TaskPoll::Complete(png) = png_task.step(4096).unwrap() {
+                    break png;
+                }
+            };
+            png_time.push(ms(start));
+            let start = Instant::now();
+            let digest = sha2::Sha256::digest(&png);
+            hash.push(ms(start));
+            assert_eq!(digest.len(), 32);
+            let start = Instant::now();
+            let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+            decode.push(ms(start));
+            assert_eq!(decoded.width(), 1440);
+            let start = Instant::now();
+            assert!(task.resolve_live_preview().unwrap());
+            gpu.push(ms(start));
+            assert_eq!(task.take_raw_preview().unwrap().rgba.len(), 1440 * 810 * 4);
+        }
+        let old = [&read, &encode, &png_time, &hash, &decode].map(|times| median(times.clone()));
+        let new = median(gpu);
+        eprintln!(
+            "PREVIEW_COST denoise={denoise} 1440x810 old_ms: readback={:.2} tonemap+rgba={:.2} png={:.2} sha256={:.2} png_decode={:.2} total={:.2} | new_ms: gpu_resolve+readback={:.2}",
+            old[0],
+            old[1],
+            old[2],
+            old[3],
+            old[4],
+            old.iter().sum::<f64>(),
+            new
+        );
+    }
 }
